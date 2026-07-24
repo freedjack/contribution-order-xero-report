@@ -43,25 +43,39 @@ final class Test_CORX_Report_Query_Sql extends TestCase {
     $this->assertSame('`wp_test`.`wp_postmeta`', $this->query->exposeQualifyWpTable('wp_postmeta'));
   }
 
-  public function test_uses_sql_contribution_listing_for_account_invoice_filters(): void {
-    $this->assertTrue($this->query->exposeUsesSqlContributionListing([
-      'present_in_account_invoice' => 1,
-    ]));
-    $this->assertTrue($this->query->exposeUsesSqlContributionListing([
-      'needs_update' => '1',
-    ]));
-    $this->assertTrue($this->query->exposeUsesSqlContributionListing([
-      'sync_date' => '2026-01-15',
-    ]));
-    $this->assertTrue($this->query->exposeUsesSqlContributionListing([
-      'sync_status' => 'error',
-    ]));
-    $this->assertTrue($this->query->exposeUsesSqlContributionListing([
-      'order_source' => 'Direct',
-    ]));
-    $this->assertFalse($this->query->exposeUsesSqlContributionListing([
-      'date_from' => '2026-01-01',
-    ]));
+  public function test_build_row_merges_contribution_invoice_and_contact_fields(): void {
+    $row = $this->query->exposeBuildRow(
+      [
+        'id' => 42,
+        'contact_id' => 7,
+        'receive_date' => '2026-01-15 10:00:00',
+        'total_amount' => 99.5,
+        'currency' => 'GBP',
+        'invoice_id' => '100_woocommerce',
+        'contribution_status_id' => 1,
+      ],
+      [
+        'id' => 900,
+        'accounts_invoice_id' => 'xero-abc',
+        'accounts_needs_update' => 1,
+        'is_error_resolved' => 0,
+        'error_data' => '',
+        'accounts_status_id' => 2,
+        'last_sync_date' => '2026-01-16 12:00:00',
+      ],
+      ['display_name' => 'Jane Doe', 'email' => 'jane@example.com'],
+      [1 => 'Completed']
+    );
+
+    $this->assertSame(42, $row['contribution_id']);
+    $this->assertSame(7, $row['contact_id']);
+    $this->assertSame('Completed', $row['contribution_status']);
+    $this->assertSame('Jane Doe', $row['display_name']);
+    $this->assertSame('jane@example.com', $row['email']);
+    $this->assertSame(900, $row['account_invoice_row_id']);
+    $this->assertSame('xero-abc', $row['accounts_invoice_id']);
+    $this->assertSame(1, $row['accounts_needs_update']);
+    $this->assertSame('2026-01-16 12:00:00', $row['last_sync_date']);
   }
 
   public function test_sql_exists_account_invoice_filters_includes_plugin_and_needs_update(): void {

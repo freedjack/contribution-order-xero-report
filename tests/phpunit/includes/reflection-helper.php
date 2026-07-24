@@ -63,8 +63,11 @@ class CORX_Report_Query_Testable extends CORX_Report_Query {
     return $this->invokeParentPrivate('qualifyWpTable', [$table]);
   }
 
-  public function exposeUsesSqlContributionListing(array $filters): bool {
-    return $this->invokeParentPrivate('usesSqlContributionListing', [$filters]);
+  /**
+   * @return array<string, mixed>
+   */
+  public function exposeBuildRow(array $contribution, array $invoice, array $contact, array $statusLabels): array {
+    return $this->invokeParentPrivate('buildRow', [$contribution, $invoice, $contact, $statusLabels]);
   }
 
   public function exposeSqlExistsAccountInvoiceFilters(array $filters): string {

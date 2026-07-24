@@ -185,29 +185,78 @@ class CORX_Report_Query {
       return ['rows' => [], 'total' => 0];
     }
 
-    if ($this->usesSqlContributionListing($filters)) {
-      return $this->getRowsViaSql($filters, $sorting, $perPage, $pageNum);
+    $filterBySyncDate = trim((string) ($filters['sync_date'] ?? '')) !== '';
+    if ($filterBySyncDate && !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($filters['sync_date'] ?? ''))) {
+      return ['rows' => [], 'total' => 0];
     }
 
+    $contactContribIds = null;
+    $contactSearch = trim((string) ($filters['contact_search'] ?? ''));
+    if ($contactSearch !== '') {
+      $contactIDs = $this->resolveContactIds($contactSearch);
+      if ($contactIDs === null || empty($contactIDs)) {
+        return ['rows' => [], 'total' => 0];
+      }
+      $contactContribIds = $this->resolveContributionIdsByContacts($contactIDs);
+      if (empty($contactContribIds)) {
+        return ['rows' => [], 'total' => 0];
+      }
+    }
+
+    $whereParts = $this->buildContributionSqlWhereParts($filters, $contactContribIds);
+    if ($whereParts === null) {
+      return ['rows' => [], 'total' => 0];
+    }
+
+    $whereSql = implode(' AND ', $whereParts);
+    $orderCol = ((string) ($sorting['orderby'] ?? 'receive_date')) === 'contribution_id' ? 'c.id' : 'c.receive_date';
+    $orderDir = strtoupper((string) ($sorting['order'] ?? 'DESC')) === 'ASC' ? 'ASC' : 'DESC';
+    $orderSql = "{$orderCol} {$orderDir}, c.id {$orderDir}";
+
+    $fromC = $this->civiContributionFromAliasC();
+    $countSql = "SELECT COUNT(*) FROM {$fromC} WHERE {$whereSql}";
+    $countRaw = $this->wpdb->get_var($countSql);
+    if ($this->wpdb->last_error !== '') {
+      return ['rows' => [], 'total' => 0];
+    }
+    $count = (int) $countRaw;
+    if ($count <= 0) {
+      return ['rows' => [], 'total' => 0];
+    }
+
+    $perPage = max(1, $perPage);
     $offset = max(0, ($pageNum - 1) * $perPage);
-    $baseParams = $this->buildContributionParams($filters);
-    $countParams = $baseParams;
-
-    $baseParams['options'] = [
-      'sort' => $this->buildSort($sorting),
-      'offset' => $offset,
-      'limit' => $perPage,
-    ];
-
-    $countResult = $this->api('Contribution', 'getcount', $countParams);
-    $count = $this->extractCount($countResult);
-
-    $contributionResult = $this->api('Contribution', 'get', $baseParams);
-    if (!empty($contributionResult['is_error']) || empty($contributionResult['values'])) {
+    $idsSql = "SELECT c.id FROM {$fromC} WHERE {$whereSql} ORDER BY {$orderSql} LIMIT " . (int) $perPage . ' OFFSET ' . (int) $offset;
+    $idCol = $this->wpdb->get_col($idsSql);
+    if ($this->wpdb->last_error !== '') {
+      return ['rows' => [], 'total' => $count];
+    }
+    if (!is_array($idCol) || empty($idCol)) {
       return ['rows' => [], 'total' => $count];
     }
 
-    $contributions = array_values($contributionResult['values']);
+    $pageIds = array_values(array_filter(array_map('intval', $idCol)));
+    $contribResult = $this->api('Contribution', 'get', [
+      'version' => 3,
+      'sequential' => 1,
+      'id' => ['IN' => $pageIds],
+      'return' => ['id', 'contact_id', 'receive_date', 'total_amount', 'currency', 'invoice_id', 'contribution_status_id'],
+      'options' => ['limit' => 0],
+    ]);
+    if (!empty($contribResult['is_error']) || empty($contribResult['values'])) {
+      return ['rows' => [], 'total' => $count];
+    }
+
+    $contributions = array_values($contribResult['values']);
+    $rank = array_flip($pageIds);
+    usort($contributions, static function ($a, $b) use ($rank) {
+      $ia = (int) ($a['id'] ?? 0);
+      $ib = (int) ($b['id'] ?? 0);
+      $ra = $rank[$ia] ?? PHP_INT_MAX;
+      $rb = $rank[$ib] ?? PHP_INT_MAX;
+      return $ra <=> $rb;
+    });
+
     $normalized = $this->buildEnrichedRowsFromContributions($contributions);
     return [
       'rows' => $normalized,
@@ -302,27 +351,8 @@ class CORX_Report_Query {
       }
       $contactID = (int) ($contribution['contact_id'] ?? 0);
       $contact = $contactMap[$contactID] ?? ['display_name' => '', 'email' => ''];
-      $statusID = (int) ($contribution['contribution_status_id'] ?? 0);
 
-      $rows[] = [
-        'contribution_id' => $contributionID,
-        'contact_id' => $contactID,
-        'receive_date' => (string) ($contribution['receive_date'] ?? ''),
-        'total_amount' => (float) ($contribution['total_amount'] ?? 0),
-        'currency' => (string) ($contribution['currency'] ?? ''),
-        'invoice_id' => (string) ($contribution['invoice_id'] ?? ''),
-        'contribution_status_id' => $statusID,
-        'contribution_status' => (string) ($statusLabels[$statusID] ?? 'Unknown'),
-        'display_name' => (string) ($contact['display_name'] ?? ''),
-        'email' => (string) ($contact['email'] ?? ''),
-        'account_invoice_row_id' => (int) ($invoice['id'] ?? 0),
-        'accounts_invoice_id' => (string) ($invoice['accounts_invoice_id'] ?? ''),
-        'accounts_needs_update' => (int) ($invoice['accounts_needs_update'] ?? 0),
-        'is_error_resolved' => !empty($invoice['is_error_resolved']) ? 1 : 0,
-        'error_data' => (string) ($invoice['error_data'] ?? ''),
-        'accounts_status_id' => (int) ($invoice['accounts_status_id'] ?? 0),
-        'last_sync_date' => (string) ($invoice['last_sync_date'] ?? ''),
-      ];
+      $rows[] = $this->buildRow($contribution, $invoice, $contact, $statusLabels);
     }
 
     $rows = $this->attachWooOrderData($rows);
@@ -373,132 +403,6 @@ class CORX_Report_Query {
     natcasesort($out);
     $out = array_values($out);
     return $out;
-  }
-
-  private function buildContributionParams(array $filters): array {
-    $params = [
-      'version' => 3,
-      'sequential' => 1,
-      'return' => ['id', 'contact_id', 'receive_date', 'total_amount', 'currency', 'invoice_id', 'contribution_status_id'],
-    ];
-    if (!empty($filters['date_from'])) {
-      $params['receive_date'] = ['>=' => $filters['date_from'] . ' 00:00:00'];
-    }
-    if (!empty($filters['date_to'])) {
-      $params['receive_date']['<='] = $filters['date_to'] . ' 23:59:59';
-    }
-    if ($filters['min_amount'] !== '') {
-      $params['total_amount'] = ['>=' => (float) $filters['min_amount']];
-    }
-
-    $contactIDs = $this->resolveContactIds($filters['contact_search'] ?? '');
-    if ($contactIDs !== null) {
-      if (empty($contactIDs)) {
-        $params['id'] = -1;
-        return $params;
-      }
-      $params = $this->applyContributionIdConstraint($params, $this->resolveContributionIdsByContacts($contactIDs));
-    }
-
-    return $params;
-  }
-
-  /**
-   * Whether contribution listing must use SQL (EXISTS) instead of materializing huge id IN lists.
-   */
-  private function usesSqlContributionListing(array $filters): bool {
-    $filterByPresence = !empty($filters['present_in_account_invoice']);
-    $filterByNeedsUpdate = in_array((string) ($filters['needs_update'] ?? ''), ['0', '1'], true);
-    $filterBySyncDate = trim((string) ($filters['sync_date'] ?? '')) !== '';
-    $accountInvoiceShape = $filterByPresence || $filterByNeedsUpdate || $filterBySyncDate;
-    $syncStatus = trim((string) ($filters['sync_status'] ?? ''));
-    $orderSource = trim((string) ($filters['order_source'] ?? ''));
-    return $accountInvoiceShape || $syncStatus !== '' || $orderSource !== '';
-  }
-
-  /**
-   * Paged report rows using civicrm_contribution + EXISTS (no unbounded id lists).
-   *
-   * @return array{rows: array<int, array<string, mixed>>, total: int}
-   */
-  private function getRowsViaSql(array $filters, array $sorting, int $perPage, int $pageNum): array {
-    $filterBySyncDate = trim((string) ($filters['sync_date'] ?? '')) !== '';
-    if ($filterBySyncDate && !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($filters['sync_date'] ?? ''))) {
-      return ['rows' => [], 'total' => 0];
-    }
-
-    $contactContribIds = null;
-    $contactSearch = trim((string) ($filters['contact_search'] ?? ''));
-    if ($contactSearch !== '') {
-      $contactIDs = $this->resolveContactIds($contactSearch);
-      if ($contactIDs === null || empty($contactIDs)) {
-        return ['rows' => [], 'total' => 0];
-      }
-      $contactContribIds = $this->resolveContributionIdsByContacts($contactIDs);
-      if (empty($contactContribIds)) {
-        return ['rows' => [], 'total' => 0];
-      }
-    }
-
-    $whereParts = $this->buildContributionSqlWhereParts($filters, $contactContribIds);
-    if ($whereParts === null) {
-      return ['rows' => [], 'total' => 0];
-    }
-
-    $whereSql = implode(' AND ', $whereParts);
-    $orderCol = ((string) ($sorting['orderby'] ?? 'receive_date')) === 'contribution_id' ? 'c.id' : 'c.receive_date';
-    $orderDir = strtoupper((string) ($sorting['order'] ?? 'DESC')) === 'ASC' ? 'ASC' : 'DESC';
-    $orderSql = "{$orderCol} {$orderDir}, c.id {$orderDir}";
-
-    $fromC = $this->civiContributionFromAliasC();
-    $countSql = "SELECT COUNT(*) FROM {$fromC} WHERE {$whereSql}";
-    $countRaw = $this->wpdb->get_var($countSql);
-    if ($this->wpdb->last_error !== '') {
-      return ['rows' => [], 'total' => 0];
-    }
-    $count = (int) $countRaw;
-    if ($count <= 0) {
-      return ['rows' => [], 'total' => 0];
-    }
-
-    $perPage = max(1, $perPage);
-    $offset = max(0, ($pageNum - 1) * $perPage);
-    $idsSql = "SELECT c.id FROM {$fromC} WHERE {$whereSql} ORDER BY {$orderSql} LIMIT " . (int) $perPage . ' OFFSET ' . (int) $offset;
-    $idCol = $this->wpdb->get_col($idsSql);
-    if ($this->wpdb->last_error !== '') {
-      return ['rows' => [], 'total' => $count];
-    }
-    if (!is_array($idCol) || empty($idCol)) {
-      return ['rows' => [], 'total' => $count];
-    }
-
-    $pageIds = array_values(array_filter(array_map('intval', $idCol)));
-    $contribResult = $this->api('Contribution', 'get', [
-      'version' => 3,
-      'sequential' => 1,
-      'id' => ['IN' => $pageIds],
-      'return' => ['id', 'contact_id', 'receive_date', 'total_amount', 'currency', 'invoice_id', 'contribution_status_id'],
-      'options' => ['limit' => 0],
-    ]);
-    if (!empty($contribResult['is_error']) || empty($contribResult['values'])) {
-      return ['rows' => [], 'total' => $count];
-    }
-
-    $contributions = array_values($contribResult['values']);
-    $rank = array_flip($pageIds);
-    usort($contributions, static function ($a, $b) use ($rank) {
-      $ia = (int) ($a['id'] ?? 0);
-      $ib = (int) ($b['id'] ?? 0);
-      $ra = $rank[$ia] ?? PHP_INT_MAX;
-      $rb = $rank[$ib] ?? PHP_INT_MAX;
-      return $ra <=> $rb;
-    });
-
-    $normalized = $this->buildEnrichedRowsFromContributions($contributions);
-    return [
-      'rows' => $normalized,
-      'total' => $count,
-    ];
   }
 
   /**
@@ -669,32 +573,46 @@ class CORX_Report_Query {
       $contactID = (int) ($contribution['contact_id'] ?? 0);
       $contact = $contactMap[$contactID] ?? ['display_name' => '', 'email' => ''];
       $invoice = $invoiceMap[$contributionID] ?? [];
-      $statusID = (int) ($contribution['contribution_status_id'] ?? 0);
 
-      $rows[] = [
-        'contribution_id' => $contributionID,
-        'contact_id' => $contactID,
-        'receive_date' => (string) ($contribution['receive_date'] ?? ''),
-        'total_amount' => (float) ($contribution['total_amount'] ?? 0),
-        'currency' => (string) ($contribution['currency'] ?? ''),
-        'invoice_id' => (string) ($contribution['invoice_id'] ?? ''),
-        'contribution_status_id' => $statusID,
-        'contribution_status' => (string) ($statusLabels[$statusID] ?? 'Unknown'),
-        'display_name' => (string) ($contact['display_name'] ?? ''),
-        'email' => (string) ($contact['email'] ?? ''),
-        'account_invoice_row_id' => (int) ($invoice['id'] ?? 0),
-        'accounts_invoice_id' => (string) ($invoice['accounts_invoice_id'] ?? ''),
-        'accounts_needs_update' => (int) ($invoice['accounts_needs_update'] ?? 0),
-        'is_error_resolved' => !empty($invoice['is_error_resolved']) ? 1 : 0,
-        'error_data' => (string) ($invoice['error_data'] ?? ''),
-        'accounts_status_id' => (int) ($invoice['accounts_status_id'] ?? 0),
-        'last_sync_date' => (string) ($invoice['last_sync_date'] ?? ''),
-      ];
+      $rows[] = $this->buildRow($contribution, $invoice, $contact, $statusLabels);
     }
 
     $rows = $this->attachWooOrderData($rows);
     $normalized = $this->normalizeRows($rows);
     return $this->fillOrderSource($normalized);
+  }
+
+  /**
+   * @param array<string, mixed> $contribution
+   * @param array<string, mixed> $invoice
+   * @param array{display_name: string, email: string} $contact
+   * @param array<int, string> $statusLabels
+   * @return array<string, mixed>
+   */
+  private function buildRow(array $contribution, array $invoice, array $contact, array $statusLabels): array {
+    $contributionID = (int) ($contribution['id'] ?? 0);
+    $contactID = (int) ($contribution['contact_id'] ?? 0);
+    $statusID = (int) ($contribution['contribution_status_id'] ?? 0);
+
+    return [
+      'contribution_id' => $contributionID,
+      'contact_id' => $contactID,
+      'receive_date' => (string) ($contribution['receive_date'] ?? ''),
+      'total_amount' => (float) ($contribution['total_amount'] ?? 0),
+      'currency' => (string) ($contribution['currency'] ?? ''),
+      'invoice_id' => (string) ($contribution['invoice_id'] ?? ''),
+      'contribution_status_id' => $statusID,
+      'contribution_status' => (string) ($statusLabels[$statusID] ?? 'Unknown'),
+      'display_name' => (string) ($contact['display_name'] ?? ''),
+      'email' => (string) ($contact['email'] ?? ''),
+      'account_invoice_row_id' => (int) ($invoice['id'] ?? 0),
+      'accounts_invoice_id' => (string) ($invoice['accounts_invoice_id'] ?? ''),
+      'accounts_needs_update' => (int) ($invoice['accounts_needs_update'] ?? 0),
+      'is_error_resolved' => !empty($invoice['is_error_resolved']) ? 1 : 0,
+      'error_data' => (string) ($invoice['error_data'] ?? ''),
+      'accounts_status_id' => (int) ($invoice['accounts_status_id'] ?? 0),
+      'last_sync_date' => (string) ($invoice['last_sync_date'] ?? ''),
+    ];
   }
 
   private function resolveContributionIdsByContacts(array $contactIDs): array {
@@ -718,34 +636,6 @@ class CORX_Report_Query {
     return array_values(array_unique(array_filter($ids)));
   }
 
-  private function applyContributionIdConstraint(array $params, array $ids): array {
-    $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
-    if (empty($ids)) {
-      $params['id'] = -1;
-      return $params;
-    }
-
-    if (!isset($params['id'])) {
-      $params['id'] = ['IN' => $ids];
-      return $params;
-    }
-
-    if (is_array($params['id']) && isset($params['id']['IN']) && is_array($params['id']['IN'])) {
-      $intersection = array_values(array_intersect($params['id']['IN'], $ids));
-      $params['id'] = empty($intersection) ? -1 : ['IN' => $intersection];
-      return $params;
-    }
-
-    if (is_numeric($params['id'])) {
-      $single = (int) $params['id'];
-      $params['id'] = in_array($single, $ids, true) ? $single : -1;
-      return $params;
-    }
-
-    $params['id'] = ['IN' => $ids];
-    return $params;
-  }
-
   private function extractCount($countResult): int {
     if (is_numeric($countResult)) {
       return (int) $countResult;
@@ -762,12 +652,6 @@ class CORX_Report_Query {
       }
     }
     return 0;
-  }
-
-  private function buildSort(array $sorting): string {
-    $order = strtoupper((string) ($sorting['order'] ?? 'DESC')) === 'ASC' ? 'ASC' : 'DESC';
-    $orderby = (string) ($sorting['orderby'] ?? 'receive_date');
-    return $orderby === 'contribution_id' ? ('id ' . $order) : ('receive_date ' . $order);
   }
 
   private function resolveContactIds(string $searchTerm): ?array {
