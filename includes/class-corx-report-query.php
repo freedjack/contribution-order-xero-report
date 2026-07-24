@@ -19,6 +19,107 @@ class CORX_Report_Query {
   }
 
   /**
+   * Backtick-quote a single SQL identifier (database or table name from trusted config only).
+   */
+  private function quoteSqlIdent(string $name): string {
+    if ($name === '') {
+      return '``';
+    }
+    return '`' . str_replace('`', '``', $name) . '`';
+  }
+
+  private function getWordpressDatabaseName(): string {
+    return (string) $this->wpdb->dbname;
+  }
+
+  /**
+   * CiviCRM database name (may differ from WordPress when using a split DSN).
+   */
+  protected function getCivicrmDatabaseName(): string {
+    if (class_exists('CRM_Core_Config')) {
+      $dsn = CRM_Core_Config::singleton()->dsn;
+      if (is_array($dsn) && !empty($dsn['database'])) {
+        return (string) $dsn['database'];
+      }
+      if (is_string($dsn) && $dsn !== '') {
+        $normalized = preg_replace('#^mysqli?://#i', 'mysql://', $dsn);
+        $parsed = @parse_url($normalized);
+        if (is_array($parsed) && !empty($parsed['path'])) {
+          return trim((string) $parsed['path'], '/');
+        }
+      }
+    }
+    return $this->getWordpressDatabaseName();
+  }
+
+  /**
+   * Qualified Civi table for SQL executed on the WordPress DB handle (cross-DB when needed).
+   */
+  private function qualifyCiviTable(string $table): string {
+    $civi = $this->getCivicrmDatabaseName();
+    $wp = $this->getWordpressDatabaseName();
+    if ($civi === '' || $civi === $wp) {
+      return $this->quoteSqlIdent($table);
+    }
+    return $this->quoteSqlIdent($civi) . '.' . $this->quoteSqlIdent($table);
+  }
+
+  /**
+   * Qualified WordPress table for SQL that also references Civi tables on the same connection.
+   */
+  private function qualifyWpTable(string $table): string {
+    return $this->quoteSqlIdent($this->getWordpressDatabaseName()) . '.' . $this->quoteSqlIdent($table);
+  }
+
+  private function civiContributionFromAliasC(): string {
+    return $this->qualifyCiviTable('civicrm_contribution') . ' c';
+  }
+
+  /**
+   * Smoke test for split-database installs: listing SQL must see civicrm_* and wp_* together.
+   *
+   * @return array{ok: bool, message: string, wp_database?: string, civi_database?: string, same_database?: bool, sample_count?: int, steps?: array<int, array<string, mixed>>}
+   */
+  public function smokeTestSqlListingConnection(): array {
+    if (!$this->bootstrapCivi()) {
+      return ['ok' => false, 'message' => 'CiviCRM could not be bootstrapped.'];
+    }
+    $wpDb = $this->getWordpressDatabaseName();
+    $civiDb = $this->getCivicrmDatabaseName();
+    $same = ($civiDb === $wpDb);
+    $from = $this->civiContributionFromAliasC();
+    $acc = $this->qualifyCiviTable('civicrm_account_invoice');
+    $steps = [];
+
+    $sql1 = "SELECT COUNT(*) FROM {$from} WHERE EXISTS (SELECT 1 FROM {$acc} ai WHERE ai.contribution_id = c.id AND ai.plugin = %s LIMIT 1)";
+    $q1 = $this->wpdb->prepare($sql1, 'xero');
+    $c1 = $this->wpdb->get_var($q1);
+    $err1 = $this->wpdb->last_error;
+    $steps[] = ['name' => 'contribution + account_invoice EXISTS', 'ok' => $err1 === '', 'error' => $err1, 'count' => $c1 !== null ? (int) $c1 : null];
+
+    $pm = $this->qualifyWpTable($this->wpdb->postmeta);
+    $sql2 = "SELECT COUNT(*) FROM {$from} WHERE EXISTS (SELECT 1 FROM {$pm} pm WHERE pm.meta_key = '_woocommerce_civicrm_contribution_id' AND pm.meta_value = CAST(c.id AS CHAR) LIMIT 1)";
+    $c2 = $this->wpdb->get_var($sql2);
+    $err2 = $this->wpdb->last_error;
+    $steps[] = ['name' => 'contribution + wp postmeta EXISTS', 'ok' => $err2 === '', 'error' => $err2, 'count' => $c2 !== null ? (int) $c2 : null];
+
+    $ok = $steps[0]['ok'] && $steps[1]['ok'];
+    $message = $ok
+      ? 'Cross-database SQL smoke tests passed.'
+      : 'One or more cross-database queries failed (check MySQL user has SELECT on both WordPress and Civi databases).';
+
+    return [
+      'ok' => $ok,
+      'message' => $message,
+      'wp_database' => $wpDb,
+      'civi_database' => $civiDb,
+      'same_database' => $same,
+      'sample_count' => $steps[0]['count'],
+      'steps' => $steps,
+    ];
+  }
+
+  /**
    * Set accounts_needs_update on AccountInvoice rows (queues them for the Xero sync job).
    *
    * @param array $accountInvoiceRowIds AccountInvoice.id values (not contribution IDs).
@@ -32,7 +133,6 @@ class CORX_Report_Query {
         'errors' => ['CiviCRM could not be bootstrapped.'],
       ];
     }
-
     $ids = array_values(array_unique(array_filter(array_map('intval', $accountInvoiceRowIds))));
     $ok = 0;
     $fail = 0;
@@ -42,17 +142,39 @@ class CORX_Report_Query {
       if ($id <= 0) {
         continue;
       }
-      $result = $this->api('AccountInvoice', 'create', [
+      $updateResult = $this->api('AccountInvoice', 'update', [
         'version' => 3,
         'id' => $id,
         'accounts_needs_update' => 1,
+        'is_error_resolved' => 1,
+        'error_data' => '',
       ]);
-      if (!empty($result['is_error'])) {
+
+      if (!empty($updateResult['is_error'])) {
         $fail++;
-        $errors[] = 'AccountInvoice ' . $id . ': ' . (string) ($result['error_message'] ?? 'API error');
-      } else {
-        $ok++;
+        $errors[] = 'AccountInvoice ' . $id . ' update: ' . (string) ($updateResult['error_message'] ?? 'API error');
+        continue;
       }
+      $updatedCount = $this->extractCount($updateResult);
+      if ($updatedCount > 0) {
+        $ok++;
+        continue;
+      }
+
+      // Rare fallback: if row disappeared between report render and action, attempt create.
+      $createResult = $this->api('AccountInvoice', 'create', [
+        'version' => 3,
+        'id' => $id,
+        'plugin' => 'xero',
+        'accounts_needs_update' => 1,
+        'is_error_resolved' => 1,
+      ]);
+      if (!empty($createResult['is_error'])) {
+        $fail++;
+        $errors[] = 'AccountInvoice ' . $id . ' create: ' . (string) ($createResult['error_message'] ?? 'API error');
+        continue;
+      }
+      $ok++;
     }
 
     return ['ok' => $ok, 'fail' => $fail, 'errors' => $errors];
@@ -63,15 +185,20 @@ class CORX_Report_Query {
       return ['rows' => [], 'total' => 0];
     }
 
+    if ($this->usesSqlContributionListing($filters)) {
+      return $this->getRowsViaSql($filters, $sorting, $perPage, $pageNum);
+    }
+
     $offset = max(0, ($pageNum - 1) * $perPage);
     $baseParams = $this->buildContributionParams($filters);
+    $countParams = $baseParams;
+
     $baseParams['options'] = [
       'sort' => $this->buildSort($sorting),
       'offset' => $offset,
       'limit' => $perPage,
     ];
 
-    $countParams = $this->buildContributionParams($filters);
     $countResult = $this->api('Contribution', 'getcount', $countParams);
     $count = $this->extractCount($countResult);
 
@@ -81,48 +208,7 @@ class CORX_Report_Query {
     }
 
     $contributions = array_values($contributionResult['values']);
-    $contributionIDs = array_values(array_unique(array_map(static function ($row) {
-      return (int) ($row['id'] ?? 0);
-    }, $contributions)));
-    $contactIDs = array_values(array_unique(array_map(static function ($row) {
-      return (int) ($row['contact_id'] ?? 0);
-    }, $contributions)));
-
-    $statusLabels = $this->getContributionStatusLabels();
-    $contactMap = $this->getContactMap($contactIDs);
-    $invoiceMap = $this->getAccountInvoiceMap($contributionIDs);
-
-    $rows = [];
-    foreach ($contributions as $contribution) {
-      $contributionID = (int) ($contribution['id'] ?? 0);
-      $contactID = (int) ($contribution['contact_id'] ?? 0);
-      $contact = $contactMap[$contactID] ?? ['display_name' => '', 'email' => ''];
-      $invoice = $invoiceMap[$contributionID] ?? [];
-      $statusID = (int) ($contribution['contribution_status_id'] ?? 0);
-
-      $rows[] = [
-        'contribution_id' => $contributionID,
-        'contact_id' => $contactID,
-        'receive_date' => (string) ($contribution['receive_date'] ?? ''),
-        'total_amount' => (float) ($contribution['total_amount'] ?? 0),
-        'currency' => (string) ($contribution['currency'] ?? ''),
-        'invoice_id' => (string) ($contribution['invoice_id'] ?? ''),
-        'contribution_status_id' => $statusID,
-        'contribution_status' => (string) ($statusLabels[$statusID] ?? 'Unknown'),
-        'display_name' => (string) ($contact['display_name'] ?? ''),
-        'email' => (string) ($contact['email'] ?? ''),
-        'account_invoice_row_id' => (int) ($invoice['id'] ?? 0),
-        'accounts_invoice_id' => (string) ($invoice['accounts_invoice_id'] ?? ''),
-        'accounts_needs_update' => (int) ($invoice['accounts_needs_update'] ?? 0),
-        'error_data' => (string) ($invoice['error_data'] ?? ''),
-        'accounts_status_id' => (int) ($invoice['accounts_status_id'] ?? 0),
-        'last_sync_date' => (string) ($invoice['last_sync_date'] ?? ''),
-      ];
-    }
-
-    $rows = $this->attachWooOrderData($rows);
-    $normalized = array_map([$this, 'normalizeRow'], $rows);
-    $normalized = $this->fillOrderSource($normalized);
+    $normalized = $this->buildEnrichedRowsFromContributions($contributions);
     return [
       'rows' => $normalized,
       'total' => $count,
@@ -151,7 +237,7 @@ class CORX_Report_Query {
       'sequential' => 1,
       'plugin' => 'xero',
       'id' => ['IN' => $ids],
-      'return' => ['id', 'contribution_id', 'accounts_invoice_id', 'accounts_needs_update', 'error_data', 'accounts_status_id', 'last_sync_date'],
+      'return' => ['id', 'contribution_id', 'accounts_invoice_id', 'accounts_needs_update', 'is_error_resolved', 'error_data', 'accounts_status_id', 'last_sync_date'],
       'options' => ['limit' => 0],
     ]);
     if (!empty($invResult['is_error']) || empty($invResult['values'])) {
@@ -232,6 +318,7 @@ class CORX_Report_Query {
         'account_invoice_row_id' => (int) ($invoice['id'] ?? 0),
         'accounts_invoice_id' => (string) ($invoice['accounts_invoice_id'] ?? ''),
         'accounts_needs_update' => (int) ($invoice['accounts_needs_update'] ?? 0),
+        'is_error_resolved' => !empty($invoice['is_error_resolved']) ? 1 : 0,
         'error_data' => (string) ($invoice['error_data'] ?? ''),
         'accounts_status_id' => (int) ($invoice['accounts_status_id'] ?? 0),
         'last_sync_date' => (string) ($invoice['last_sync_date'] ?? ''),
@@ -239,7 +326,7 @@ class CORX_Report_Query {
     }
 
     $rows = $this->attachWooOrderData($rows);
-    $normalized = array_map([$this, 'normalizeRow'], $rows);
+    $normalized = $this->normalizeRows($rows);
     return $this->fillOrderSource($normalized);
   }
 
@@ -313,57 +400,239 @@ class CORX_Report_Query {
       $params = $this->applyContributionIdConstraint($params, $this->resolveContributionIdsByContacts($contactIDs));
     }
 
-    $contributionIDs = $this->resolveAccountInvoiceFilteredContributionIds($filters);
-    if ($contributionIDs !== null) {
-      if (empty($contributionIDs)) {
-        $params['id'] = -1;
-        return $params;
-      }
-      $params = $this->applyContributionIdConstraint($params, $contributionIDs);
-    }
-
-    $orderSource = trim((string) ($filters['order_source'] ?? ''));
-    if ($orderSource !== '') {
-      $sourceContributionIds = $this->resolveContributionIdsByOrderSource($orderSource);
-      if (empty($sourceContributionIds)) {
-        $params['id'] = -1;
-        return $params;
-      }
-      $params = $this->applyContributionIdConstraint($params, $sourceContributionIds);
-    }
-
     return $params;
   }
 
   /**
-   * Contribution IDs whose linked Woo order has the given _order_source meta.
-   *
-   * @return int[]
+   * Whether contribution listing must use SQL (EXISTS) instead of materializing huge id IN lists.
    */
-  private function resolveContributionIdsByOrderSource(string $source): array {
+  private function usesSqlContributionListing(array $filters): bool {
+    $filterByPresence = !empty($filters['present_in_account_invoice']);
+    $filterByNeedsUpdate = in_array((string) ($filters['needs_update'] ?? ''), ['0', '1'], true);
+    $filterBySyncDate = trim((string) ($filters['sync_date'] ?? '')) !== '';
+    $accountInvoiceShape = $filterByPresence || $filterByNeedsUpdate || $filterBySyncDate;
+    $syncStatus = trim((string) ($filters['sync_status'] ?? ''));
+    $orderSource = trim((string) ($filters['order_source'] ?? ''));
+    return $accountInvoiceShape || $syncStatus !== '' || $orderSource !== '';
+  }
+
+  /**
+   * Paged report rows using civicrm_contribution + EXISTS (no unbounded id lists).
+   *
+   * @return array{rows: array<int, array<string, mixed>>, total: int}
+   */
+  private function getRowsViaSql(array $filters, array $sorting, int $perPage, int $pageNum): array {
+    $filterBySyncDate = trim((string) ($filters['sync_date'] ?? '')) !== '';
+    if ($filterBySyncDate && !preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($filters['sync_date'] ?? ''))) {
+      return ['rows' => [], 'total' => 0];
+    }
+
+    $contactContribIds = null;
+    $contactSearch = trim((string) ($filters['contact_search'] ?? ''));
+    if ($contactSearch !== '') {
+      $contactIDs = $this->resolveContactIds($contactSearch);
+      if ($contactIDs === null || empty($contactIDs)) {
+        return ['rows' => [], 'total' => 0];
+      }
+      $contactContribIds = $this->resolveContributionIdsByContacts($contactIDs);
+      if (empty($contactContribIds)) {
+        return ['rows' => [], 'total' => 0];
+      }
+    }
+
+    $whereParts = $this->buildContributionSqlWhereParts($filters, $contactContribIds);
+    if ($whereParts === null) {
+      return ['rows' => [], 'total' => 0];
+    }
+
+    $whereSql = implode(' AND ', $whereParts);
+    $orderCol = ((string) ($sorting['orderby'] ?? 'receive_date')) === 'contribution_id' ? 'c.id' : 'c.receive_date';
+    $orderDir = strtoupper((string) ($sorting['order'] ?? 'DESC')) === 'ASC' ? 'ASC' : 'DESC';
+    $orderSql = "{$orderCol} {$orderDir}, c.id {$orderDir}";
+
+    $fromC = $this->civiContributionFromAliasC();
+    $countSql = "SELECT COUNT(*) FROM {$fromC} WHERE {$whereSql}";
+    $countRaw = $this->wpdb->get_var($countSql);
+    if ($this->wpdb->last_error !== '') {
+      return ['rows' => [], 'total' => 0];
+    }
+    $count = (int) $countRaw;
+    if ($count <= 0) {
+      return ['rows' => [], 'total' => 0];
+    }
+
+    $perPage = max(1, $perPage);
+    $offset = max(0, ($pageNum - 1) * $perPage);
+    $idsSql = "SELECT c.id FROM {$fromC} WHERE {$whereSql} ORDER BY {$orderSql} LIMIT " . (int) $perPage . ' OFFSET ' . (int) $offset;
+    $idCol = $this->wpdb->get_col($idsSql);
+    if ($this->wpdb->last_error !== '') {
+      return ['rows' => [], 'total' => $count];
+    }
+    if (!is_array($idCol) || empty($idCol)) {
+      return ['rows' => [], 'total' => $count];
+    }
+
+    $pageIds = array_values(array_filter(array_map('intval', $idCol)));
+    $contribResult = $this->api('Contribution', 'get', [
+      'version' => 3,
+      'sequential' => 1,
+      'id' => ['IN' => $pageIds],
+      'return' => ['id', 'contact_id', 'receive_date', 'total_amount', 'currency', 'invoice_id', 'contribution_status_id'],
+      'options' => ['limit' => 0],
+    ]);
+    if (!empty($contribResult['is_error']) || empty($contribResult['values'])) {
+      return ['rows' => [], 'total' => $count];
+    }
+
+    $contributions = array_values($contribResult['values']);
+    $rank = array_flip($pageIds);
+    usort($contributions, static function ($a, $b) use ($rank) {
+      $ia = (int) ($a['id'] ?? 0);
+      $ib = (int) ($b['id'] ?? 0);
+      $ra = $rank[$ia] ?? PHP_INT_MAX;
+      $rb = $rank[$ib] ?? PHP_INT_MAX;
+      return $ra <=> $rb;
+    });
+
+    $normalized = $this->buildEnrichedRowsFromContributions($contributions);
+    return [
+      'rows' => $normalized,
+      'total' => $count,
+    ];
+  }
+
+  /**
+   * @param array<int, int>|null $contactContribIds
+   * @return string[]|null WHERE fragments (already escaped via wpdb->prepare); null = impossible filter.
+   */
+  private function buildContributionSqlWhereParts(array $filters, ?array $contactContribIds): ?array {
+    $parts = ['1=1'];
+
+    if (!empty($filters['date_from'])) {
+      $parts[] = $this->wpdb->prepare('c.receive_date >= %s', $filters['date_from'] . ' 00:00:00');
+    }
+    if (!empty($filters['date_to'])) {
+      $parts[] = $this->wpdb->prepare('c.receive_date <= %s', $filters['date_to'] . ' 23:59:59');
+    }
+    if ($filters['min_amount'] !== '' && $filters['min_amount'] !== null) {
+      $parts[] = $this->wpdb->prepare('c.total_amount >= %f', (float) $filters['min_amount']);
+    }
+
+    if ($contactContribIds !== null) {
+      $contactContribIds = array_values(array_unique(array_filter(array_map('intval', $contactContribIds))));
+      if (empty($contactContribIds)) {
+        return null;
+      }
+      $parts[] = 'c.id IN (' . implode(',', $contactContribIds) . ')';
+    }
+
+    $existsAccount = $this->sqlExistsAccountInvoiceFilters($filters);
+    if ($existsAccount !== '') {
+      $parts[] = $existsAccount;
+    }
+
+    $existsSync = $this->sqlExistsSyncStatus((string) ($filters['sync_status'] ?? ''));
+    if ($existsSync !== '') {
+      $parts[] = $existsSync;
+    }
+
+    $orderSource = trim((string) ($filters['order_source'] ?? ''));
+    if ($orderSource !== '') {
+      $existsSource = $this->sqlExistsOrderSource($orderSource);
+      if ($existsSource === null) {
+        return null;
+      }
+      $parts[] = $existsSource;
+    }
+
+    return $parts;
+  }
+
+  /**
+   * EXISTS for civicrm_account_invoice matching present / needs_update / sync_date (same semantics as former DAO DISTINCT list + intersection).
+   */
+  private function sqlExistsAccountInvoiceFilters(array $filters): string {
+    $filterByPresence = !empty($filters['present_in_account_invoice']);
+    $filterByNeedsUpdate = in_array((string) ($filters['needs_update'] ?? ''), ['0', '1'], true);
+    $filterSyncDate = trim((string) ($filters['sync_date'] ?? ''));
+    $filterBySyncDate = $filterSyncDate !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $filterSyncDate);
+    if (!$filterByPresence && !$filterByNeedsUpdate && !$filterBySyncDate) {
+      return '';
+    }
+
+    $inner = ["ai.contribution_id = c.id", "ai.plugin = 'xero'", 'ai.contribution_id IS NOT NULL'];
+    if ($filterByNeedsUpdate) {
+      $inner[] = $this->wpdb->prepare('ai.accounts_needs_update = %d', (int) $filters['needs_update']);
+    }
+    if ($filterBySyncDate) {
+      $inner[] = $this->wpdb->prepare('DATE(ai.last_sync_date) = %s', $filterSyncDate);
+    }
+    $innerSql = implode(' AND ', $inner);
+    $tbl = $this->qualifyCiviTable('civicrm_account_invoice');
+    return "EXISTS (SELECT 1 FROM {$tbl} ai WHERE {$innerSql})";
+  }
+
+  /**
+   * Second EXISTS for sync_status (intersected with account-invoice shape in old code).
+   */
+  private function sqlExistsSyncStatus(string $syncStatus): string {
+    $syncStatus = trim($syncStatus);
+    if ($syncStatus === '') {
+      return '';
+    }
+    $base = ["ai2.contribution_id = c.id", "ai2.plugin = 'xero'", 'ai2.contribution_id IS NOT NULL'];
+    switch ($syncStatus) {
+      case 'error':
+        $base[] = "ai2.error_data IS NOT NULL AND ai2.error_data <> ''";
+        break;
+
+      case 'synced':
+        $base[] = "ai2.accounts_invoice_id IS NOT NULL AND ai2.accounts_invoice_id <> ''";
+        break;
+
+      case 'needs_update':
+        $base[] = 'ai2.accounts_needs_update = 1';
+        break;
+
+      case 'not_synced':
+        $base[] = "(ai2.accounts_invoice_id IS NULL OR ai2.accounts_invoice_id = '')";
+        $base[] = "(ai2.error_data IS NULL OR ai2.error_data = '')";
+        $base[] = '(ai2.accounts_needs_update IS NULL OR ai2.accounts_needs_update = 0)';
+        break;
+
+      default:
+        return '';
+    }
+    $innerSql = implode(' AND ', $base);
+    $tbl = $this->qualifyCiviTable('civicrm_account_invoice');
+    return "EXISTS (SELECT 1 FROM {$tbl} ai2 WHERE {$innerSql})";
+  }
+
+  /**
+   * EXISTS for WooCommerce postmeta → contribution id (replaces resolveContributionIdsByOrderSource list).
+   *
+   * @return string|null SQL fragment or null if prepare failed.
+   */
+  private function sqlExistsOrderSource(string $source): ?string {
     $source = trim($source);
     if ($source === '') {
-      return [];
+      return null;
     }
+    $pm = $this->qualifyWpTable($this->wpdb->postmeta);
     $sql = "
-      SELECT DISTINCT pm_civ.meta_value AS contribution_id
-      FROM {$this->wpdb->postmeta} pm_civ
-      LEFT JOIN {$this->wpdb->postmeta} pm_src
-        ON pm_src.post_id = pm_civ.post_id
-        AND pm_src.meta_key = %s
-      LEFT JOIN {$this->wpdb->postmeta} pm_created
-        ON pm_created.post_id = pm_civ.post_id
-        AND pm_created.meta_key = %s
-      WHERE pm_civ.meta_key = '_woocommerce_civicrm_contribution_id'
-      AND (
-        pm_src.meta_value = %s
-        OR (
-          %s = 'Direct'
-          AND pm_created.meta_value = 'checkout'
-        )
-        OR (
-          %s = 'Web admin'
-          AND pm_created.meta_value = 'admin'
+      EXISTS (
+        SELECT 1
+        FROM {$pm} pm_civ
+        LEFT JOIN {$pm} pm_src
+          ON pm_src.post_id = pm_civ.post_id AND pm_src.meta_key = %s
+        LEFT JOIN {$pm} pm_created
+          ON pm_created.post_id = pm_civ.post_id AND pm_created.meta_key = %s
+        WHERE pm_civ.meta_key = '_woocommerce_civicrm_contribution_id'
+        AND pm_civ.meta_value = CAST(c.id AS CHAR)
+        AND (
+          pm_src.meta_value = %s
+          OR ( %s = 'Direct' AND pm_created.meta_value = 'checkout' )
+          OR ( %s = 'Web admin' AND pm_created.meta_value = 'admin' )
         )
       )
     ";
@@ -375,15 +644,57 @@ class CORX_Report_Query {
       $source,
       $source
     );
-    $col = $this->wpdb->get_col($prepared);
-    if (!is_array($col)) {
-      return [];
+    return ($prepared === false || $prepared === null) ? null : $prepared;
+  }
+
+  /**
+   * @param array<int, array<string, mixed>> $contributions
+   * @return array<int, array<string, mixed>>
+   */
+  private function buildEnrichedRowsFromContributions(array $contributions): array {
+    $contributionIDs = array_values(array_unique(array_map(static function ($row) {
+      return (int) ($row['id'] ?? 0);
+    }, $contributions)));
+    $contactIDs = array_values(array_unique(array_map(static function ($row) {
+      return (int) ($row['contact_id'] ?? 0);
+    }, $contributions)));
+
+    $statusLabels = $this->getContributionStatusLabels();
+    $contactMap = $this->getContactMap($contactIDs);
+    $invoiceMap = $this->getAccountInvoiceMap($contributionIDs);
+
+    $rows = [];
+    foreach ($contributions as $contribution) {
+      $contributionID = (int) ($contribution['id'] ?? 0);
+      $contactID = (int) ($contribution['contact_id'] ?? 0);
+      $contact = $contactMap[$contactID] ?? ['display_name' => '', 'email' => ''];
+      $invoice = $invoiceMap[$contributionID] ?? [];
+      $statusID = (int) ($contribution['contribution_status_id'] ?? 0);
+
+      $rows[] = [
+        'contribution_id' => $contributionID,
+        'contact_id' => $contactID,
+        'receive_date' => (string) ($contribution['receive_date'] ?? ''),
+        'total_amount' => (float) ($contribution['total_amount'] ?? 0),
+        'currency' => (string) ($contribution['currency'] ?? ''),
+        'invoice_id' => (string) ($contribution['invoice_id'] ?? ''),
+        'contribution_status_id' => $statusID,
+        'contribution_status' => (string) ($statusLabels[$statusID] ?? 'Unknown'),
+        'display_name' => (string) ($contact['display_name'] ?? ''),
+        'email' => (string) ($contact['email'] ?? ''),
+        'account_invoice_row_id' => (int) ($invoice['id'] ?? 0),
+        'accounts_invoice_id' => (string) ($invoice['accounts_invoice_id'] ?? ''),
+        'accounts_needs_update' => (int) ($invoice['accounts_needs_update'] ?? 0),
+        'is_error_resolved' => !empty($invoice['is_error_resolved']) ? 1 : 0,
+        'error_data' => (string) ($invoice['error_data'] ?? ''),
+        'accounts_status_id' => (int) ($invoice['accounts_status_id'] ?? 0),
+        'last_sync_date' => (string) ($invoice['last_sync_date'] ?? ''),
+      ];
     }
-    $ids = [];
-    foreach ($col as $v) {
-      $ids[] = (int) $v;
-    }
-    return array_values(array_unique(array_filter($ids)));
+
+    $rows = $this->attachWooOrderData($rows);
+    $normalized = $this->normalizeRows($rows);
+    return $this->fillOrderSource($normalized);
   }
 
   private function resolveContributionIdsByContacts(array $contactIDs): array {
@@ -495,50 +806,6 @@ class CORX_Report_Query {
     return array_values(array_unique(array_filter($ids)));
   }
 
-  private function resolveAccountInvoiceFilteredContributionIds(array $filters): ?array {
-    $filterByPresence = !empty($filters['present_in_account_invoice']);
-    $filterByNeedsUpdate = in_array((string) ($filters['needs_update'] ?? ''), ['0', '1'], true);
-    $filterSyncDate = trim((string) ($filters['sync_date'] ?? ''));
-    $filterBySyncDate = $filterSyncDate !== '';
-    if (!$filterByPresence && !$filterByNeedsUpdate && !$filterBySyncDate) {
-      return null;
-    }
-
-    if ($filterBySyncDate && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $filterSyncDate)) {
-      return [];
-    }
-
-    // Use DAO SQL instead of AccountInvoice API3 date filters: range operators on
-    // last_sync_date are not applied reliably for this entity in all Civi versions.
-    if (!class_exists('CRM_Core_DAO')) {
-      return [];
-    }
-
-    $sql = 'SELECT DISTINCT contribution_id FROM civicrm_account_invoice WHERE plugin = %1 AND contribution_id IS NOT NULL';
-    $daoParams = [1 => ['xero', 'String']];
-    $idx = 2;
-    if ($filterByNeedsUpdate) {
-      $sql .= ' AND accounts_needs_update = %' . $idx;
-      $daoParams[$idx] = [(int) $filters['needs_update'], 'Integer'];
-      $idx++;
-    }
-    if ($filterBySyncDate) {
-      $sql .= ' AND DATE(last_sync_date) = %' . $idx;
-      $daoParams[$idx] = [$filterSyncDate, 'String'];
-    }
-
-    $dao = \CRM_Core_DAO::executeQuery($sql, $daoParams);
-    $ids = [];
-    while ($dao->fetch()) {
-      $cid = (int) ($dao->contribution_id ?? 0);
-      if ($cid > 0) {
-        $ids[] = $cid;
-      }
-    }
-
-    return array_values(array_unique($ids));
-  }
-
   private function getContactMap(array $contactIDs): array {
     if (empty($contactIDs)) {
       return [];
@@ -585,7 +852,7 @@ class CORX_Report_Query {
       'sequential' => 1,
       'plugin' => 'xero',
       'contribution_id' => ['IN' => $contributionIDs],
-      'return' => ['id', 'contribution_id', 'accounts_invoice_id', 'accounts_needs_update', 'error_data', 'accounts_status_id', 'last_sync_date'],
+      'return' => ['id', 'contribution_id', 'accounts_invoice_id', 'accounts_needs_update', 'is_error_resolved', 'error_data', 'accounts_status_id', 'last_sync_date'],
       'options' => ['limit' => 0, 'sort' => 'id DESC'],
     ]);
     if (!empty($result['is_error']) || empty($result['values'])) {
@@ -647,6 +914,9 @@ class CORX_Report_Query {
     ";
     $prepared = $this->wpdb->prepare($sql, array_map('strval', $contributionIDs));
     $mappings = $this->wpdb->get_results($prepared, ARRAY_A);
+    if (!is_array($mappings)) {
+      $mappings = [];
+    }
 
     $orderMap = [];
     foreach ($mappings as $mapping) {
@@ -667,16 +937,80 @@ class CORX_Report_Query {
     return $rows;
   }
 
-  private function normalizeRow(array $row): array {
-    $orderID = (int) ($row['order_id_from_meta'] ?? 0);
+  /**
+   * @param array<int, array<string, mixed>> $rows
+   * @return array<int, array<string, mixed>>
+   */
+  private function normalizeRows(array $rows): array {
+    if (empty($rows)) {
+      return [];
+    }
 
+    $orderIdsNeedingStatus = [];
+    foreach ($rows as $row) {
+      $orderID = $this->resolveOrderIdFromRow($row);
+      if ($orderID > 0 && empty($row['order_status'])) {
+        $orderIdsNeedingStatus[$orderID] = true;
+      }
+    }
+
+    $statusMap = $this->getPostStatusMap(array_keys($orderIdsNeedingStatus));
+    $normalized = [];
+    foreach ($rows as $row) {
+      $normalized[] = $this->normalizeRow($row, $statusMap);
+    }
+    return $normalized;
+  }
+
+  /**
+   * @param array<string, mixed> $row
+   */
+  private function resolveOrderIdFromRow(array $row): int {
+    $orderID = (int) ($row['order_id_from_meta'] ?? 0);
     if ($orderID <= 0 && !empty($row['invoice_id']) && preg_match('/^(\d+)_woocommerce$/', (string) $row['invoice_id'], $matches)) {
       $orderID = (int) $matches[1];
     }
+    return $orderID;
+  }
+
+  /**
+   * @param array<int, int> $orderIds
+   * @return array<int, string>
+   */
+  private function getPostStatusMap(array $orderIds): array {
+    $orderIds = array_values(array_unique(array_filter(array_map('intval', $orderIds))));
+    if (empty($orderIds)) {
+      return [];
+    }
+
+    $placeholders = implode(',', array_fill(0, count($orderIds), '%d'));
+    $sql = "SELECT ID, post_status FROM {$this->wpdb->posts} WHERE ID IN ({$placeholders})";
+    $prepared = $this->wpdb->prepare($sql, $orderIds);
+    $results = $this->wpdb->get_results($prepared, ARRAY_A);
+    if (!is_array($results)) {
+      return [];
+    }
+
+    $map = [];
+    foreach ($results as $resultRow) {
+      $id = (int) ($resultRow['ID'] ?? 0);
+      if ($id > 0) {
+        $map[$id] = (string) ($resultRow['post_status'] ?? '');
+      }
+    }
+    return $map;
+  }
+
+  /**
+   * @param array<string, mixed> $row
+   * @param array<int, string> $statusMap
+   * @return array<string, mixed>
+   */
+  private function normalizeRow(array $row, array $statusMap = []): array {
+    $orderID = $this->resolveOrderIdFromRow($row);
 
     if ($orderID > 0 && empty($row['order_status'])) {
-      $status = get_post_status($orderID);
-      $row['order_status'] = $status ?: '';
+      $row['order_status'] = $statusMap[$orderID] ?? '';
     }
 
     $syncState = 'not_synced';
@@ -685,6 +1019,8 @@ class CORX_Report_Query {
     $hasAI = !empty($row['account_invoice_row_id']);
     $hasError = !empty($row['error_data']);
     $needsUpdate = !empty($row['accounts_needs_update']);
+    $isErrorResolved = !empty($row['is_error_resolved']);
+    $eligibleForBatchSync = !$hasError || $isErrorResolved;
 
     if ($xeroID !== '') {
       $syncState = 'synced';
@@ -692,7 +1028,7 @@ class CORX_Report_Query {
     } elseif ($hasError) {
       $syncState = 'error';
       $syncMessage = 'Error';
-    } elseif ($hasAI && $needsUpdate) {
+    } elseif ($hasAI && $needsUpdate && $eligibleForBatchSync) {
       $syncState = 'needs_update';
       $syncMessage = 'Update queued';
     } elseif (!$hasAI) {

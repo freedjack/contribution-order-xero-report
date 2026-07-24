@@ -8,9 +8,11 @@ class CORX_Report_Page {
 
   public static function init(): void {
     add_action('admin_init', [self::class, 'maybeStreamCsvExports'], 1);
+    add_action('admin_init', [self::class, 'handleQueueInvoiceRequest'], 2);
     add_action('admin_menu', [self::class, 'registerMenu'], 100);
     add_action('admin_enqueue_scripts', [self::class, 'enqueueAssets']);
     add_action('admin_notices', [self::class, 'renderAdminNotices']);
+    add_action('admin_notices', [self::class, 'renderDependencyNotices']);
   }
 
   public static function registerMenu(): void {
@@ -45,8 +47,6 @@ class CORX_Report_Page {
       wp_die('Insufficient permissions');
     }
 
-    self::handleQueueInvoiceRequest();
-
     $filters = self::readFilters();
     $query = new CORX_Report_Query();
     $orderSources = $query->getDistinctOrderSources();
@@ -55,6 +55,9 @@ class CORX_Report_Page {
     ?>
     <div class="wrap">
       <h1>Contribution Order Xero Report</h1>
+      <p class="description">
+        <?php esc_html_e('Report filters run in the database; use date range or contact search to narrow results on large sites.', 'contribution-order-xero-report'); ?>
+      </p>
       <form method="get" class="corx-filter-form">
         <input type="hidden" name="page" value="<?php echo esc_attr(self::PAGE_SLUG); ?>">
         <input type="hidden" name="corx_filtered" value="1">
@@ -76,6 +79,15 @@ class CORX_Report_Page {
           <label>
             <input type="checkbox" name="present_in_account_invoice" value="1" <?php checked(!empty($filters['present_in_account_invoice'])); ?>>
             Present in account_invoice
+          </label>
+          <label>Sync status
+            <select name="sync_status">
+              <option value="" <?php selected($filters['sync_status'], ''); ?>>All</option>
+              <option value="synced" <?php selected($filters['sync_status'], 'synced'); ?>>Synced</option>
+              <option value="error" <?php selected($filters['sync_status'], 'error'); ?>>Has errors</option>
+              <option value="not_synced" <?php selected($filters['sync_status'], 'not_synced'); ?>>Not synced</option>
+              <option value="needs_update" <?php selected($filters['sync_status'], 'needs_update'); ?>>Update queued</option>
+            </select>
           </label>
           <label>Sync date
             <input type="date" name="sync_date" value="<?php echo esc_attr($filters['sync_date']); ?>">
@@ -99,9 +111,10 @@ class CORX_Report_Page {
           <a class="button" href="<?php echo esc_url(admin_url('admin.php?page=' . self::PAGE_SLUG)); ?>">Reset</a>
         </div>
       </form>
-      <form id="corx-report-list-form" method="get" class="corx-list-table-form">
+      <form id="corx-report-list-form" method="post" class="corx-list-table-form">
         <?php self::renderListFormPreservedFields($filters); ?>
         <?php wp_nonce_field('corx_export_page', 'corx_export_nonce'); ?>
+        <?php wp_nonce_field('corx_queue_invoice', 'corx_queue_nonce'); ?>
         <p class="corx-export-actions">
           <button type="submit" name="corx_export_page" value="1" class="button"><?php esc_html_e('Export CSV (current page)', 'contribution-order-xero-report'); ?></button>
           <button type="submit" name="corx_export_all" value="1" class="button"><?php esc_html_e('Export CSV (all matching rows)', 'contribution-order-xero-report'); ?></button>
@@ -117,10 +130,11 @@ class CORX_Report_Page {
    */
   private static function renderListFormPreservedFields(array $filters): void {
     echo '<input type="hidden" name="page" value="' . esc_attr(self::PAGE_SLUG) . '">';
-    if (!empty($_GET['corx_filtered'])) {
+    $request = wp_unslash($_REQUEST);
+    if (!empty($request['corx_filtered'])) {
       echo '<input type="hidden" name="corx_filtered" value="1">';
     }
-    $textKeys = ['date_from', 'date_to', 'min_amount', 'contact_search', 'needs_update', 'order_source', 'sync_date'];
+    $textKeys = ['date_from', 'date_to', 'min_amount', 'contact_search', 'needs_update', 'order_source', 'sync_date', 'sync_status'];
     foreach ($textKeys as $key) {
       $val = (string) ($filters[$key] ?? '');
       if ($val !== '') {
@@ -130,15 +144,15 @@ class CORX_Report_Page {
     if (!empty($filters['present_in_account_invoice'])) {
       echo '<input type="hidden" name="present_in_account_invoice" value="1">';
     }
-    if (!empty($_GET['orderby'])) {
-      echo '<input type="hidden" name="orderby" value="' . esc_attr(sanitize_key($_GET['orderby'])) . '">';
+    if (!empty($request['orderby'])) {
+      echo '<input type="hidden" name="orderby" value="' . esc_attr(sanitize_key($request['orderby'])) . '">';
     }
-    if (!empty($_GET['order'])) {
-      $order = strtoupper(sanitize_key($_GET['order'])) === 'ASC' ? 'ASC' : 'DESC';
+    if (!empty($request['order'])) {
+      $order = strtoupper(sanitize_key($request['order'])) === 'ASC' ? 'ASC' : 'DESC';
       echo '<input type="hidden" name="order" value="' . esc_attr($order) . '">';
     }
-    if (!empty($_GET['paged'])) {
-      $paged = max(1, (int) $_GET['paged']);
+    if (!empty($request['paged'])) {
+      $paged = max(1, (int) $request['paged']);
       echo '<input type="hidden" name="paged" value="' . esc_attr((string) $paged) . '">';
     }
   }
@@ -171,13 +185,20 @@ class CORX_Report_Page {
       if (!empty($_REQUEST['corx_export_all'])) {
         $batchSize = 500;
         $sorting = ['orderby' => $orderby, 'order' => $order];
-        CORX_Report_Csv::streamDownload(
+        $exportResult = CORX_Report_Csv::streamDownload(
           'contribution-xero-report-all-' . gmdate('Y-m-d-His') . '.csv',
           static function (int $pageNum) use ($query, $filters, $sorting, $batchSize): array {
             $result = $query->getRows($filters, $sorting, $batchSize, $pageNum);
             return $result['rows'] ?? [];
           }
         );
+        if (!empty($exportResult['truncated'])) {
+          set_transient(
+            'corx_export_truncated_' . get_current_user_id(),
+            (int) ($exportResult['written'] ?? CORX_Report_Csv::STREAM_MAX_ROWS),
+            5 * MINUTE_IN_SECONDS
+          );
+        }
         exit;
       }
 
@@ -223,22 +244,26 @@ class CORX_Report_Page {
   }
 
   /**
-   * Queue one AccountInvoice row via GET (nonce + id) so row actions do not require nested forms.
+   * Queue one AccountInvoice row via POST (nonce + id) from the list-table form.
    */
-  private static function handleQueueInvoiceRequest(): void {
-    if (empty($_GET['page']) || sanitize_key(wp_unslash($_GET['page'])) !== self::PAGE_SLUG) {
+  public static function handleQueueInvoiceRequest(): void {
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
       return;
     }
-    if (empty($_GET['corx_queue_invoice_id'])) {
+    if (empty($_POST['page']) || sanitize_key(wp_unslash($_POST['page'])) !== self::PAGE_SLUG) {
       return;
     }
-    $id = (int) $_GET['corx_queue_invoice_id'];
+    if (empty($_POST['corx_queue_invoice_id'])) {
+      return;
+    }
+    if (!current_user_can('manage_options')) {
+      return;
+    }
+    $id = (int) wp_unslash($_POST['corx_queue_invoice_id']);
     if ($id <= 0) {
       return;
     }
-    if (!isset($_GET['_wpnonce']) || !wp_verify_nonce(sanitize_text_field(wp_unslash($_GET['_wpnonce'])), 'corx_queue_invoice_' . $id)) {
-      return;
-    }
+    check_admin_referer('corx_queue_invoice', 'corx_queue_nonce');
 
     $query = new CORX_Report_Query();
     $result = $query->queueAccountInvoicesForUpdate([$id]);
@@ -246,7 +271,7 @@ class CORX_Report_Page {
     if (!$back) {
       $back = admin_url('admin.php?page=' . self::PAGE_SLUG);
     }
-    $back = remove_query_arg(['corx_queue_invoice_id', '_wpnonce', 'corx_notice', 'corx_n', 'corx_fail', 'corx_err'], $back);
+    $back = remove_query_arg(['corx_notice', 'corx_n', 'corx_fail', 'corx_err'], $back);
     $args = [
       'corx_notice' => $result['fail'] > 0 ? 'partial' : 'ok',
       'corx_n' => $result['ok'],
@@ -287,6 +312,20 @@ class CORX_Report_Page {
   }
 
   public static function renderAdminNotices(): void {
+    if (self::isReportScreen()) {
+      $truncatedRows = get_transient('corx_export_truncated_' . get_current_user_id());
+      if ($truncatedRows !== false) {
+        delete_transient('corx_export_truncated_' . get_current_user_id());
+        echo '<div class="notice notice-warning is-dismissible"><p>' . esc_html(
+          sprintf(
+            /* translators: %d: maximum number of exported rows */
+            __('Your last CSV export was truncated at %d rows. Narrow your filters and export again for remaining rows.', 'contribution-order-xero-report'),
+            (int) $truncatedRows
+          )
+        ) . '</p></div>';
+      }
+    }
+
     if (empty($_GET['corx_notice']) || !self::isReportScreen()) {
       return;
     }
@@ -345,6 +384,23 @@ class CORX_Report_Page {
     echo '<div class="notice ' . esc_attr($class) . ' is-dismissible"><p>' . esc_html($msg) . '</p></div>';
   }
 
+  public static function renderDependencyNotices(): void {
+    if (!self::isReportScreen() || !current_user_can('manage_options')) {
+      return;
+    }
+
+    $missing = CORX_Dependencies::getMissing();
+    if (empty($missing)) {
+      return;
+    }
+
+    echo '<div class="notice notice-error"><p><strong>' . esc_html__('Contribution Order Xero Report:', 'contribution-order-xero-report') . '</strong> ';
+    echo esc_html__('Missing required dependencies:', 'contribution-order-xero-report') . ' ';
+    echo esc_html(implode(', ', $missing));
+    echo '. ' . esc_html__('The report may return empty or incomplete data until these are active.', 'contribution-order-xero-report');
+    echo '</p></div>';
+  }
+
   private static function isReportScreen(): bool {
     if (!is_admin() || empty($_GET['page'])) {
       return false;
@@ -353,16 +409,19 @@ class CORX_Report_Page {
   }
 
   private static function readFilters(): array {
-    $isFilteredRequest = isset($_GET['corx_filtered']);
+    $request = wp_unslash($_REQUEST);
+    $isFilteredRequest = isset($request['corx_filtered']);
     return [
-      'date_from' => sanitize_text_field($_GET['date_from'] ?? ''),
-      'date_to' => sanitize_text_field($_GET['date_to'] ?? ''),
-      'min_amount' => sanitize_text_field($_GET['min_amount'] ?? ''),
-      'contact_search' => sanitize_text_field($_GET['contact_search'] ?? ''),
-      'needs_update' => sanitize_text_field($_GET['needs_update'] ?? ''),
-      'order_source' => sanitize_text_field($_GET['order_source'] ?? ''),
-      'sync_date' => sanitize_text_field($_GET['sync_date'] ?? ''),
-      'present_in_account_invoice' => $isFilteredRequest ? (isset($_GET['present_in_account_invoice']) ? 1 : 0) : 1,
+      'date_from' => sanitize_text_field($request['date_from'] ?? ''),
+      'date_to' => sanitize_text_field($request['date_to'] ?? ''),
+      'min_amount' => sanitize_text_field($request['min_amount'] ?? ''),
+      'contact_search' => sanitize_text_field($request['contact_search'] ?? ''),
+      'needs_update' => sanitize_text_field($request['needs_update'] ?? ''),
+      'order_source' => sanitize_text_field($request['order_source'] ?? ''),
+      'sync_date' => sanitize_text_field($request['sync_date'] ?? ''),
+      'sync_status' => sanitize_key($request['sync_status'] ?? ''),
+      // When unset (first visit / reset), default to rows with a Xero account_invoice record; SQL path uses EXISTS (no giant id lists).
+      'present_in_account_invoice' => $isFilteredRequest ? (isset($request['present_in_account_invoice']) ? 1 : 0) : 1,
     ];
   }
 }

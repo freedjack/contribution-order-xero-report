@@ -7,6 +7,9 @@ defined('ABSPATH') || exit;
  */
 class CORX_Report_Csv {
 
+  /** Hard cap on streamed "export all" rows (safety). */
+  public const STREAM_MAX_ROWS = 5000;
+
   /**
    * @param array<int, array<string, mixed>> $rows
    */
@@ -26,11 +29,12 @@ class CORX_Report_Csv {
    * @param string   $filename  Download filename.
    * @param callable $fetchPage fn(int $pageNum): array<int, array<string, mixed>>
    * @param int      $maxRows   Hard cap on total rows streamed (safety).
+   * @return array{truncated: bool, written: int}
    */
-  public static function streamDownload(string $filename, callable $fetchPage, int $maxRows = 5000): void {
+  public static function streamDownload(string $filename, callable $fetchPage, int $maxRows = self::STREAM_MAX_ROWS): array {
     $out = self::beginDownload($filename);
     if ($out === false) {
-      return;
+      return ['truncated' => false, 'written' => 0];
     }
 
     @set_time_limit(0);
@@ -40,6 +44,7 @@ class CORX_Report_Csv {
     ignore_user_abort(true);
 
     $written = 0;
+    $truncated = false;
     $pageNum = 1;
     while ($written < $maxRows) {
       $batch = call_user_func($fetchPage, $pageNum);
@@ -48,16 +53,47 @@ class CORX_Report_Csv {
       }
       if ($written + count($batch) > $maxRows) {
         $batch = array_slice($batch, 0, $maxRows - $written);
+        $truncated = true;
       }
       self::writeRows($out, $batch);
       $written += count($batch);
+      if ($truncated) {
+        break;
+      }
       if (function_exists('flush')) {
         @flush();
       }
       $pageNum++;
     }
 
+    // Detect truncation when a full batch was written at exactly the cap (more rows may exist).
+    if (!$truncated && $written >= $maxRows) {
+      $nextBatch = call_user_func($fetchPage, $pageNum);
+      if (is_array($nextBatch) && !empty($nextBatch)) {
+        $truncated = true;
+      }
+    }
+
+    if ($truncated) {
+      self::writeTruncationNotice($out, $maxRows);
+    }
+
     self::endDownload($out);
+    return ['truncated' => $truncated, 'written' => $written];
+  }
+
+  /**
+   * Prefix risky cell values so spreadsheet apps do not treat them as formulas.
+   */
+  public static function sanitizeCsvCell(string $value): string {
+    if ($value === '') {
+      return '';
+    }
+    $first = $value[0];
+    if ($first === '=' || $first === '+' || $first === '-' || $first === '@' || $first === "\t" || $first === "\r") {
+      return "'" . $value;
+    }
+    return $value;
   }
 
   /**
@@ -95,6 +131,20 @@ class CORX_Report_Csv {
     foreach ($rows as $row) {
       fputcsv($out, self::rowToValues($row));
     }
+  }
+
+  /**
+   * @param resource $out
+   */
+  private static function writeTruncationNotice($out, int $maxRows): void {
+    $message = sprintf(
+      /* translators: %d: maximum number of exported rows */
+      __('NOTE: Export truncated at %d rows. Narrow your filters and export again for remaining rows.', 'contribution-order-xero-report'),
+      $maxRows
+    );
+    $cells = array_fill(0, count(self::headers()), '');
+    $cells[0] = self::sanitizeCsvCell($message);
+    fputcsv($out, $cells);
   }
 
   /**
@@ -156,7 +206,7 @@ class CORX_Report_Csv {
 
     $error = CORX_Report_Table::formatErrorDataForDisplay((string) ($row['error_data'] ?? ''), 2000);
 
-    return [
+    $values = [
       (string) ((int) ($row['contribution_id'] ?? 0)),
       (string) ((int) ($row['contact_id'] ?? 0)),
       (string) ($row['email'] ?? ''),
@@ -175,5 +225,7 @@ class CORX_Report_Csv {
       (string) ($row['sync_message'] ?? ''),
       $aiRow > 0 ? (string) $aiRow : '',
     ];
+
+    return array_map([self::class, 'sanitizeCsvCell'], $values);
   }
 }

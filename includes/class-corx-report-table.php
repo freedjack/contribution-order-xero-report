@@ -185,7 +185,23 @@ class CORX_Report_Table extends WP_List_Table {
     if (empty($item['account_invoice_row_id'])) {
       return '<em>N/A</em>';
     }
-    return !empty($item['accounts_needs_update']) ? '<span class="corx-badge corx-warning">Update queued</span>' : '<span class="corx-badge corx-ok">Up to date</span>';
+    $hasError = !empty($item['error_data']);
+    $needsUpdate = !empty($item['accounts_needs_update']);
+    $isErrorResolved = !empty($item['is_error_resolved']);
+    $isSynced = trim((string) ($item['accounts_invoice_id'] ?? '')) !== '';
+    $isQueueEligible = $needsUpdate && (!$hasError || $isErrorResolved);
+    $isQueueBlocked = $needsUpdate && $hasError && !$isErrorResolved;
+
+    if ($isQueueBlocked) {
+      return '<span class="corx-badge corx-error">Update blocked</span>';
+    }
+    if ($isQueueEligible) {
+      return '<span class="corx-badge corx-warning">Update queued</span>';
+    }
+    if ($isSynced && !$hasError && !$needsUpdate) {
+      return '<span class="corx-badge corx-ok">Up to date</span>';
+    }
+    return '<span class="corx-badge corx-muted">Pending</span>';
   }
 
   protected function column_queue_update($item): string {
@@ -193,15 +209,7 @@ class CORX_Report_Table extends WP_List_Table {
     if ($id <= 0) {
       return '<em>—</em>';
     }
-    $url = add_query_arg(
-      [
-        'page' => CORX_Report_Page::PAGE_SLUG,
-        'corx_queue_invoice_id' => $id,
-        '_wpnonce' => wp_create_nonce('corx_queue_invoice_' . $id),
-      ],
-      admin_url('admin.php')
-    );
-    return '<a class="button button-small" href="' . esc_url($url) . '">' . esc_html__('Queue', 'contribution-order-xero-report') . '</a>';
+    return '<button type="submit" name="corx_queue_invoice_id" value="' . esc_attr((string) $id) . '" class="button button-small">' . esc_html__('Queue', 'contribution-order-xero-report') . '</button>';
   }
 
   protected function column_last_sync_date($item): string {
