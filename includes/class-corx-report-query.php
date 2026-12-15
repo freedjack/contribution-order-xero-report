@@ -180,6 +180,97 @@ class CORX_Report_Query {
     return ['ok' => $ok, 'fail' => $fail, 'errors' => $errors];
   }
 
+  /**
+   * Prefix stored Xero invoice ids so a later pull cannot match the voided invoice.
+   *
+   * @param array $accountInvoiceRowIds AccountInvoice.id values (not contribution IDs).
+   * @return array{ok: int, fail: int, errors: string[]}
+   */
+  public function detachAccountInvoices(array $accountInvoiceRowIds): array {
+    if (!$this->bootstrapCivi()) {
+      return [
+        'ok' => 0,
+        'fail' => count($accountInvoiceRowIds),
+        'errors' => ['CiviCRM could not be bootstrapped.'],
+      ];
+    }
+    $ids = array_values(array_unique(array_filter(array_map('intval', $accountInvoiceRowIds))));
+    $ok = 0;
+    $fail = 0;
+    $errors = [];
+
+    foreach ($ids as $id) {
+      if ($id <= 0) {
+        continue;
+      }
+
+      $getResult = $this->api('AccountInvoice', 'get', [
+        'version' => 3,
+        'id' => $id,
+        'return' => ['id', 'accounts_invoice_id', 'accounts_status_id', 'accounts_needs_update'],
+      ]);
+      if (!empty($getResult['is_error'])) {
+        $fail++;
+        $errors[] = 'AccountInvoice ' . $id . ' get: ' . (string) ($getResult['error_message'] ?? 'API error');
+        continue;
+      }
+
+      $row = $this->firstApiValue($getResult);
+      if ($row === null) {
+        $fail++;
+        $errors[] = 'AccountInvoice ' . $id . ' was not found.';
+        continue;
+      }
+
+      $plan = CORX_Invoice_Detach::buildUpdate($row);
+      if (!empty($plan['skip'])) {
+        if (($plan['reason'] ?? '') === 'already') {
+          $ok++;
+          continue;
+        }
+        $fail++;
+        $errors[] = 'AccountInvoice ' . $id . ' has no Xero invoice id to detach.';
+        continue;
+      }
+
+      $updateResult = $this->api('AccountInvoice', 'update', array_merge([
+        'version' => 3,
+        'id' => $id,
+      ], $plan['values']));
+
+      if (!empty($updateResult['is_error'])) {
+        $fail++;
+        $errors[] = 'AccountInvoice ' . $id . ' update: ' . (string) ($updateResult['error_message'] ?? 'API error');
+        continue;
+      }
+      $updatedCount = $this->extractCount($updateResult);
+      if ($updatedCount > 0) {
+        $ok++;
+        continue;
+      }
+      $fail++;
+      $errors[] = 'AccountInvoice ' . $id . ' was not updated.';
+    }
+
+    return ['ok' => $ok, 'fail' => $fail, 'errors' => $errors];
+  }
+
+  /**
+   * @param mixed $result
+   * @return array<string, mixed>|null
+   */
+  private function firstApiValue($result): ?array {
+    if (!is_array($result) || empty($result['values']) || !is_array($result['values'])) {
+      return null;
+    }
+    $values = $result['values'];
+    if (isset($values['id']) || isset($values['accounts_invoice_id'])) {
+      return $values;
+    }
+    $first = reset($values);
+    return is_array($first) ? $first : null;
+  }
+
   public function getRows(array $filters, array $sorting, int $perPage, int $pageNum): array {
     if (!$this->bootstrapCivi()) {
       return ['rows' => [], 'total' => 0];
@@ -440,6 +531,14 @@ class CORX_Report_Query {
       $parts[] = $existsSync;
     }
 
+    $existsXeroId = $this->sqlExistsXeroIdState(
+      (string) ($filters['xero_id_state'] ?? ''),
+      !empty($filters['present_in_account_invoice'])
+    );
+    if ($existsXeroId !== '') {
+      $parts[] = $existsXeroId;
+    }
+
     $orderSource = trim((string) ($filters['order_source'] ?? ''));
     if ($orderSource !== '') {
       $existsSource = $this->sqlExistsOrderSource($orderSource);
@@ -492,6 +591,7 @@ class CORX_Report_Query {
 
       case 'synced':
         $base[] = "ai2.accounts_invoice_id IS NOT NULL AND ai2.accounts_invoice_id <> ''";
+        $base[] = "ai2.accounts_invoice_id NOT LIKE 'detached:%'";
         break;
 
       case 'needs_update':
@@ -510,6 +610,48 @@ class CORX_Report_Query {
     $innerSql = implode(' AND ', $base);
     $tbl = $this->qualifyCiviTable('civicrm_account_invoice');
     return "EXISTS (SELECT 1 FROM {$tbl} ai2 WHERE {$innerSql})";
+  }
+
+  /**
+   * EXISTS / NOT EXISTS for Xero invoice id state: live id, detached prefix, or missing id.
+   */
+  private function sqlExistsXeroIdState(string $state, bool $presentInAccountInvoice = false): string {
+    $state = trim($state);
+    if ($state === '') {
+      return '';
+    }
+
+    $tbl = $this->qualifyCiviTable('civicrm_account_invoice');
+    $match = ["ai3.contribution_id = c.id", "ai3.plugin = 'xero'", 'ai3.contribution_id IS NOT NULL'];
+
+    switch ($state) {
+      case 'has_id':
+        $match[] = "ai3.accounts_invoice_id IS NOT NULL AND ai3.accounts_invoice_id <> ''";
+        $match[] = "ai3.accounts_invoice_id NOT LIKE 'detached:%'";
+        break;
+
+      case 'detached':
+        $match[] = "ai3.accounts_invoice_id LIKE 'detached:%'";
+        break;
+
+      case 'no_id':
+        if ($presentInAccountInvoice) {
+          $match[] = "(ai3.accounts_invoice_id IS NULL OR ai3.accounts_invoice_id = '')";
+          break;
+        }
+        $nonEmpty = [
+          "ai3.contribution_id = c.id",
+          "ai3.plugin = 'xero'",
+          'ai3.contribution_id IS NOT NULL',
+          "ai3.accounts_invoice_id IS NOT NULL AND ai3.accounts_invoice_id <> ''",
+        ];
+        return 'NOT EXISTS (SELECT 1 FROM ' . $tbl . ' ai3 WHERE ' . implode(' AND ', $nonEmpty) . ')';
+
+      default:
+        return '';
+    }
+
+    return 'EXISTS (SELECT 1 FROM ' . $tbl . ' ai3 WHERE ' . implode(' AND ', $match) . ')';
   }
 
   /**
@@ -906,7 +1048,10 @@ class CORX_Report_Query {
     $isErrorResolved = !empty($row['is_error_resolved']);
     $eligibleForBatchSync = !$hasError || $isErrorResolved;
 
-    if ($xeroID !== '') {
+    if (CORX_Invoice_Detach::isDetached($xeroID)) {
+      $syncState = 'detached';
+      $syncMessage = 'Detached';
+    } elseif ($xeroID !== '') {
       $syncState = 'synced';
       $syncMessage = 'Synced';
     } elseif ($hasError) {

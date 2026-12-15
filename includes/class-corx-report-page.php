@@ -89,6 +89,14 @@ class CORX_Report_Page {
               <option value="needs_update" <?php selected($filters['sync_status'], 'needs_update'); ?>>Update queued</option>
             </select>
           </label>
+          <label>Xero invoice ID
+            <select name="xero_id_state">
+              <option value="" <?php selected($filters['xero_id_state'] ?? '', ''); ?>>All</option>
+              <option value="has_id" <?php selected($filters['xero_id_state'] ?? '', 'has_id'); ?>>Has Xero ID</option>
+              <option value="detached" <?php selected($filters['xero_id_state'] ?? '', 'detached'); ?>>Detached</option>
+              <option value="no_id" <?php selected($filters['xero_id_state'] ?? '', 'no_id'); ?>>No ID</option>
+            </select>
+          </label>
           <label>Sync date
             <input type="date" name="sync_date" value="<?php echo esc_attr($filters['sync_date']); ?>">
           </label>
@@ -134,7 +142,7 @@ class CORX_Report_Page {
     if (!empty($request['corx_filtered'])) {
       echo '<input type="hidden" name="corx_filtered" value="1">';
     }
-    $textKeys = ['date_from', 'date_to', 'min_amount', 'contact_search', 'needs_update', 'order_source', 'sync_date', 'sync_status'];
+    $textKeys = ['date_from', 'date_to', 'min_amount', 'contact_search', 'needs_update', 'order_source', 'sync_date', 'sync_status', 'xero_id_state'];
     foreach ($textKeys as $key) {
       $val = (string) ($filters[$key] ?? '');
       if ($val !== '') {
@@ -372,6 +380,34 @@ class CORX_Report_Page {
       if ($err !== '') {
         $msg .= ' ' . $err;
       }
+    } elseif ($notice === 'bulk_detach_ok') {
+      if ($ok <= 0) {
+        return;
+      }
+      $msg = sprintf(
+        /* translators: %d: number of invoices detached */
+        _n(
+          'Detached the Xero invoice id on %d row. A later pull will not cancel these contributions.',
+          'Detached the Xero invoice id on %d rows. A later pull will not cancel these contributions.',
+          $ok,
+          'contribution-order-xero-report'
+        ),
+        $ok
+      );
+    } elseif ($notice === 'bulk_detach_partial') {
+      $class = 'notice-warning';
+      $msg = sprintf(
+        /* translators: 1: succeeded count, 2: failed count */
+        __('Detached the Xero invoice id on %1$d row(s); %2$d failed. A later pull will not cancel the detached contributions.', 'contribution-order-xero-report'),
+        $ok,
+        $fail
+      );
+      if ($err !== '') {
+        $msg .= ' ' . $err;
+      }
+    } elseif ($notice === 'bulk_detach_none') {
+      $class = 'notice-info';
+      $msg = __('No rows selected, or none had a Xero invoice id to detach.', 'contribution-order-xero-report');
     } elseif ($notice === 'bulk_none') {
       $class = 'notice-info';
       $msg = __('No rows selected, or none had an account invoice row.', 'contribution-order-xero-report');
@@ -408,6 +444,14 @@ class CORX_Report_Page {
     return sanitize_key(wp_unslash($_GET['page'])) === self::PAGE_SLUG;
   }
 
+  /**
+   * @param mixed $value
+   */
+  private static function sanitizeXeroIdState($value): string {
+    $state = sanitize_key((string) $value);
+    return in_array($state, ['has_id', 'detached', 'no_id'], true) ? $state : '';
+  }
+
   private static function readFilters(): array {
     $request = wp_unslash($_REQUEST);
     $isFilteredRequest = isset($request['corx_filtered']);
@@ -420,6 +464,7 @@ class CORX_Report_Page {
       'order_source' => sanitize_text_field($request['order_source'] ?? ''),
       'sync_date' => sanitize_text_field($request['sync_date'] ?? ''),
       'sync_status' => sanitize_key($request['sync_status'] ?? ''),
+      'xero_id_state' => self::sanitizeXeroIdState($request['xero_id_state'] ?? ''),
       // When unset (first visit / reset), default to rows with a Xero account_invoice record; SQL path uses EXISTS (no giant id lists).
       'present_in_account_invoice' => $isFilteredRequest ? (isset($request['present_in_account_invoice']) ? 1 : 0) : 1,
     ];
