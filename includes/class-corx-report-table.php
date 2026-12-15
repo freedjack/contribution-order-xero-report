@@ -39,6 +39,7 @@ class CORX_Report_Table extends WP_List_Table {
   protected function get_bulk_actions(): array {
     return [
       'corx_queue_update' => __('Queue for Xero update', 'contribution-order-xero-report'),
+      'corx_detach_invoice' => __('Detach Xero invoice ID', 'contribution-order-xero-report'),
       'corx_export_csv' => __('Export CSV (selected)', 'contribution-order-xero-report'),
     ];
   }
@@ -54,13 +55,19 @@ class CORX_Report_Table extends WP_List_Table {
       return;
     }
     $action = $this->current_action();
-    if ($action !== 'corx_queue_update') {
+    if ($action !== 'corx_queue_update' && $action !== 'corx_detach_invoice') {
       return;
     }
     check_admin_referer('bulk-' . $this->_args['plural']);
 
     $ids = isset($_REQUEST['contribution_xero_row']) ? array_map('intval', (array) wp_unslash($_REQUEST['contribution_xero_row'])) : [];
     $ids = array_values(array_filter($ids));
+
+    if ($action === 'corx_detach_invoice') {
+      $this->processDetachBulkAction($ids);
+      return;
+    }
+
     if (empty($ids)) {
       CORX_Report_Page::redirectWithQueueNotice('bulk_none', 0, 0);
     }
@@ -75,6 +82,26 @@ class CORX_Report_Table extends WP_List_Table {
       CORX_Report_Page::redirectWithQueueNotice('bulk_ok', $result['ok'], 0);
     }
     CORX_Report_Page::redirectWithQueueNotice('bulk_partial', $result['ok'], $result['fail'], $firstErr);
+  }
+
+  /**
+   * @param array<int, int> $ids
+   */
+  private function processDetachBulkAction(array $ids): void {
+    if (empty($ids)) {
+      CORX_Report_Page::redirectWithQueueNotice('bulk_detach_none', 0, 0);
+    }
+
+    $result = $this->query->detachAccountInvoices($ids);
+    if ($result['ok'] === 0 && $result['fail'] === 0) {
+      CORX_Report_Page::redirectWithQueueNotice('bulk_detach_none', 0, 0);
+    }
+
+    $firstErr = (string) ($result['errors'][0] ?? '');
+    if ($result['fail'] === 0) {
+      CORX_Report_Page::redirectWithQueueNotice('bulk_detach_ok', $result['ok'], 0);
+    }
+    CORX_Report_Page::redirectWithQueueNotice('bulk_detach_partial', $result['ok'], $result['fail'], $firstErr);
   }
 
   public function prepare_items(): void {
@@ -188,10 +215,15 @@ class CORX_Report_Table extends WP_List_Table {
     $hasError = !empty($item['error_data']);
     $needsUpdate = !empty($item['accounts_needs_update']);
     $isErrorResolved = !empty($item['is_error_resolved']);
-    $isSynced = trim((string) ($item['accounts_invoice_id'] ?? '')) !== '';
+    $invoiceID = trim((string) ($item['accounts_invoice_id'] ?? ''));
+    $isDetached = CORX_Invoice_Detach::isDetached($invoiceID);
+    $isSynced = $invoiceID !== '';
     $isQueueEligible = $needsUpdate && (!$hasError || $isErrorResolved);
     $isQueueBlocked = $needsUpdate && $hasError && !$isErrorResolved;
 
+    if ($isDetached) {
+      return '<span class="corx-badge corx-muted">Detached</span>';
+    }
     if ($isQueueBlocked) {
       return '<span class="corx-badge corx-error">Update blocked</span>';
     }
@@ -263,6 +295,13 @@ class CORX_Report_Table extends WP_List_Table {
     $invoiceID = trim((string) ($item['accounts_invoice_id'] ?? ''));
     $state = (string) ($item['sync_state'] ?? 'not_synced');
     $message = (string) ($item['sync_message'] ?? 'Not synced');
+
+    if ($invoiceID !== '' && CORX_Invoice_Detach::isDetached($invoiceID)) {
+      $originalID = CORX_Invoice_Detach::originalInvoiceId($invoiceID);
+      $link = CORX_Link_Builder::xeroInvoiceLink($originalID);
+      $label = $originalID !== '' ? $originalID : $invoiceID;
+      return '<a href="' . esc_url($link) . '" target="_blank">' . esc_html($label) . '</a><br><span class="corx-badge corx-muted">' . esc_html($message !== '' ? $message : 'Detached') . '</span>';
+    }
 
     if ($invoiceID !== '') {
       $link = CORX_Link_Builder::xeroInvoiceLink($invoiceID);

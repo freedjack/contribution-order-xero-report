@@ -53,6 +53,7 @@ if (!function_exists('wp_json_encode')) {
 }
 
 require_once dirname(__DIR__, 2) . '/includes/class-corx-link-builder.php';
+require_once dirname(__DIR__, 2) . '/includes/class-corx-invoice-detach.php';
 require_once dirname(__DIR__, 2) . '/includes/class-corx-report-query.php';
 require_once dirname(__DIR__, 2) . '/includes/class-corx-report-csv.php';
 require_once dirname(__DIR__, 2) . '/includes/class-corx-report-table.php';

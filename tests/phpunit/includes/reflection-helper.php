@@ -78,6 +78,10 @@ class CORX_Report_Query_Testable extends CORX_Report_Query {
     return $this->invokeParentPrivate('sqlExistsSyncStatus', [$syncStatus]);
   }
 
+  public function exposeSqlExistsXeroIdState(string $state, bool $presentInAccountInvoice = false): string {
+    return $this->invokeParentPrivate('sqlExistsXeroIdState', [$state, $presentInAccountInvoice]);
+  }
+
   /**
    * @return string|null
    */

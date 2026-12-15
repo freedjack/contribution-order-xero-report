@@ -20,6 +20,7 @@ if (!class_exists('WP_List_Table')) {
 }
 
 require_once CORX_REPORT_DIR . 'includes/class-corx-link-builder.php';
+require_once CORX_REPORT_DIR . 'includes/class-corx-invoice-detach.php';
 require_once CORX_REPORT_DIR . 'includes/class-corx-dependencies.php';
 require_once CORX_REPORT_DIR . 'includes/class-corx-report-query.php';
 require_once CORX_REPORT_DIR . 'includes/class-corx-report-page.php';

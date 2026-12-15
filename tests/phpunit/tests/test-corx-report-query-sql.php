@@ -101,6 +101,44 @@ final class Test_CORX_Report_Query_Sql extends TestCase {
     $this->assertStringContainsString('ai2.accounts_needs_update IS NULL OR ai2.accounts_needs_update = 0', $sql);
   }
 
+  public function test_sql_exists_sync_status_synced_excludes_detached(): void {
+    $sql = $this->query->exposeSqlExistsSyncStatus('synced');
+    $this->assertStringContainsString("ai2.accounts_invoice_id IS NOT NULL AND ai2.accounts_invoice_id <> ''", $sql);
+    $this->assertStringContainsString("ai2.accounts_invoice_id NOT LIKE 'detached:%'", $sql);
+  }
+
+  public function test_sql_exists_xero_id_state_has_id(): void {
+    $sql = $this->query->exposeSqlExistsXeroIdState('has_id');
+    $this->assertStringContainsString('EXISTS', $sql);
+    $this->assertStringContainsString("ai3.plugin = 'xero'", $sql);
+    $this->assertStringContainsString("ai3.accounts_invoice_id IS NOT NULL AND ai3.accounts_invoice_id <> ''", $sql);
+    $this->assertStringContainsString("ai3.accounts_invoice_id NOT LIKE 'detached:%'", $sql);
+  }
+
+  public function test_sql_exists_xero_id_state_detached(): void {
+    $sql = $this->query->exposeSqlExistsXeroIdState('detached');
+    $this->assertStringContainsString('EXISTS', $sql);
+    $this->assertStringContainsString("ai3.accounts_invoice_id LIKE 'detached:%'", $sql);
+  }
+
+  public function test_sql_exists_xero_id_state_no_id_when_present_in_account_invoice(): void {
+    $sql = $this->query->exposeSqlExistsXeroIdState('no_id', true);
+    $this->assertStringContainsString('EXISTS', $sql);
+    $this->assertStringNotContainsString('NOT EXISTS', $sql);
+    $this->assertStringContainsString("ai3.accounts_invoice_id IS NULL OR ai3.accounts_invoice_id = ''", $sql);
+  }
+
+  public function test_sql_exists_xero_id_state_no_id_includes_missing_rows(): void {
+    $sql = $this->query->exposeSqlExistsXeroIdState('no_id', false);
+    $this->assertStringContainsString('NOT EXISTS', $sql);
+    $this->assertStringContainsString("ai3.accounts_invoice_id IS NOT NULL AND ai3.accounts_invoice_id <> ''", $sql);
+  }
+
+  public function test_sql_exists_xero_id_state_unknown_returns_empty(): void {
+    $this->assertSame('', $this->query->exposeSqlExistsXeroIdState(''));
+    $this->assertSame('', $this->query->exposeSqlExistsXeroIdState('other'));
+  }
+
   public function test_sql_exists_order_source_direct_maps_checkout(): void {
     $sql = $this->query->exposeSqlExistsOrderSource('Direct');
     $this->assertNotNull($sql);
